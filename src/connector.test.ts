@@ -219,6 +219,56 @@ test("other 429s keep the rate-limit text", () => {
   assert.match(text(429, { message: "Too many requests" }), /^RATE LIMITED \(429\)/);
 });
 
+// ── D1 (30 Dec 2026): the platform's per-network budget for new unpaid accounts ─────────────────
+
+// NetworkBudgetExceededException.message(DEPLOYS, 100, "5h 10m") — W-N-011, founder-approved 30 Dec
+const NETWORK_SENTENCE =
+  "Not started: new accounts on your network have started 100 deploys in the last 24 hours, which is the most new accounts on one network can start in that time. The next deploy can start in 5h 10m. Running apps are not affected, and accounts with Always-On are not counted. If you are a team or a class, email contact@snapdeploy.dev and we'll help you get started.";
+// NetworkBudgetExceededException.deployBody() — the deploy_image route (ArtifactController) and the other deploy routes
+const NETWORK_429 = {
+  error: "NETWORK_BUDGET_REACHED",
+  message: NETWORK_SENTENCE,
+  remaining: 0,
+  limit: 100,
+  resetAt: "2027-02-14T02:40:00Z",
+  timeUntilReset: "5h 10m",
+  budget: "network",
+};
+// GlobalExceptionHandler + SubscriptionRequiredException("NETWORK_BUDGET_REACHED", …) — the first start of a never-deployed app
+const NETWORK_402 = {
+  error: true,
+  reason: "NETWORK_BUDGET_REACHED",
+  message: NETWORK_SENTENCE,
+  actionUrl: "/deployments",
+  actionText: "View deployments",
+};
+// W-N-012, exactly as approved; only the number in the brackets follows the status
+const W_N_012 = (status: number) =>
+  `NOT STARTED (${status}): new accounts on this network have reached their 24-hour limit for new apps or deploys. This is an automatic abuse limit, not a payment matter. Do NOT retry: tell the user the time below and stop.`;
+
+test("429 NETWORK_BUDGET_REACHED: the W-N-012 header, then the server's sentence with the time; no rate-limit text", () => {
+  const t = text(429, NETWORK_429, "/api/mobile/deploy/image");
+  assert.deepEqual(t.split("\n"), [W_N_012(429), `SnapDeploy says: ${NETWORK_SENTENCE}`]);
+  assert.doesNotMatch(t, /RATE LIMITED|60 seconds|12 hours|DEPLOY NOT STARTED/);
+  assertNone(t);
+});
+
+test("402 NETWORK_BUDGET_REACHED: the same header with 402, the sentence and the link; never PAYMENT REQUIRED", () => {
+  const t = text(402, NETWORK_402);
+  assert.deepEqual(t.split("\n"), [
+    W_N_012(402),
+    `SnapDeploy says: ${NETWORK_SENTENCE}`,
+    "→ View deployments: https://snapdeploy.dev/deployments",
+  ]);
+  assert.doesNotMatch(t, /PAYMENT REQUIRED|plan limit|until the action above|12 hours/);
+  assertNone(t);
+});
+
+test("the per-account ceiling keeps its own header: DEPLOY_CAP_REACHED is never read as the network budget", () => {
+  assert.doesNotMatch(text(429, CAP_429_PHONE), /new accounts on this network/);
+  assert.doesNotMatch(text(402, CAP_402), /new accounts on this network/);
+});
+
 test("402 FREE_HOURS_EXHAUSTED and SIZE_REQUIRES_ALWAYS_ON: server message and link relayed, no retry", () => {
   const hours = text(402, HOURS_402);
   assert.ok(hours.includes(`SnapDeploy says: ${HOURS_402.message}`));

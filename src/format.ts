@@ -1,5 +1,16 @@
 import { ApiError, SnapDeployApi } from "./api.js";
 
+/** The platform's refusal code for its per-network budget of new apps and deploys for new unpaid accounts (D1). */
+export const NETWORK_BUDGET_REACHED = "NETWORK_BUDGET_REACHED";
+
+/** W-N-012 (founder-approved 30 Dec 2026); the number in the brackets is the status the platform answered with. */
+export function networkBudgetHeader(status: number): string {
+  return (
+    `NOT STARTED (${status}): new accounts on this network have reached their 24-hour limit for new apps or deploys. ` +
+    "This is an automatic abuse limit, not a payment matter. Do NOT retry: tell the user the time below and stop."
+  );
+}
+
 /** Turn a platform error into text the assistant can act on. The 402/429
  *  bodies are product moments, not bugs: relay the platform's own message,
  *  action link and CTA verbatim, and tell the assistant NOT to retry. */
@@ -15,6 +26,12 @@ export function apiErrorToText(err: unknown, api: SnapDeployApi): string {
     const url = b.actionUrl ?? b.redirectUrl;
     const cta = b.actionText ?? "Purchase";
     const reason = String(b.reason ?? b.error ?? "");
+    // D1 (30 Dec 2026): the network budget's refusal at a first start (W-N-012), never the payment header.
+    if (reason === NETWORK_BUDGET_REACHED) {
+      return [networkBudgetHeader(402), msg && `SnapDeploy says: ${msg}`, url && `→ ${cta}: ${api.absolute(url)}`]
+        .filter(Boolean)
+        .join("\n");
+    }
     // 0.1.3: the trial's end and the hidden deploy ceiling get their own header. Accounts opened
     // before the trial read "free plan" in the server's own title/message, so the header follows it.
     const freePlan = /free plan/i.test(`${b.title ?? ""} ${msg}`);
@@ -49,6 +66,16 @@ export function apiErrorToText(err: unknown, api: SnapDeployApi): string {
   }
 
   if (err.status === 429) {
+    // D1 (30 Dec 2026): the network budget's refusal (W-N-012), never the 60-second rate-limit text.
+    if (b.error === NETWORK_BUDGET_REACHED || b.reason === NETWORK_BUDGET_REACHED) {
+      return [
+        networkBudgetHeader(429),
+        msg && msg !== NETWORK_BUDGET_REACHED && `SnapDeploy says: ${msg}`,
+        b.actionText && b.actionUrl && `→ ${b.actionText}: ${api.absolute(b.actionUrl)}`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
     if (b.error === "DEPLOY_CAP_REACHED" || b.reason === "DEPLOY_CAP_REACHED") {
       return [
         "DEPLOY NOT STARTED (429) — this account started an unusually high number of deploys in 12 hours.",
