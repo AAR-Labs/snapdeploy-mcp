@@ -122,6 +122,10 @@ export function apiErrorToText(err: unknown, api: SnapDeployApi): string {
   // the same call — use the right tool instead).
   if (err.status === 409) {
     const reason = String(b.reason ?? b.errorCode ?? "");
+    // D1 (30 Dec 2026): the network budget's refusal on start_container / wake_container (W-N-012, status 409).
+    if (reason === NETWORK_BUDGET_REACHED) {
+      return [networkBudgetHeader(409), msg && `SnapDeploy says: ${msg}`].filter(Boolean).join("\n");
+    }
     const stateRules: Record<string, string> = {
       CONTAINER_NOT_STOPPED:
         "Start and wake work only on a STOPPED container. Check get_status; if it is already RUNNING there is nothing to do; if it is FAILED, use deploy to rebuild it.",

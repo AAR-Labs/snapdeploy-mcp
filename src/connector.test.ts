@@ -264,6 +264,23 @@ test("402 NETWORK_BUDGET_REACHED: the same header with 402, the sentence and the
   assertNone(t);
 });
 
+// MobileContainerController start / wake (R16 DS-1): NetworkBudgetExceededException.phoneBody(sentence)
+const NETWORK_409_PHONE = { error: NETWORK_SENTENCE, reason: "NETWORK_BUDGET_REACHED", message: NETWORK_SENTENCE, budget: "network" };
+
+test("409 NETWORK_BUDGET_REACHED (start_container / wake_container): the W-N-012 header with 409, then the sentence", () => {
+  for (const path of ["/api/mobile/containers/c1/start", "/api/mobile/containers/c1/wake"]) {
+    const t = text(409, NETWORK_409_PHONE, path);
+    assert.deepEqual(t.split("\n"), [W_N_012(409), `SnapDeploy says: ${NETWORK_SENTENCE}`]);
+    assert.doesNotMatch(t, /CONFLICT|get_status|BUSY|REFUSED/);
+    assertNone(t);
+  }
+});
+
+test("other 409s keep their texts", () => {
+  assert.match(text(409, { error: "Container is busy", reason: "CONTAINER_CREATING" }), /^BUSY \(409, CONTAINER_CREATING\)/);
+  assert.match(text(409, { error: "Name taken" }), /^CONFLICT \(409\): Name taken\. Check get_status before retrying\.$/);
+});
+
 test("the per-account ceiling keeps its own header: DEPLOY_CAP_REACHED is never read as the network budget", () => {
   assert.doesNotMatch(text(429, CAP_429_PHONE), /new accounts on this network/);
   assert.doesNotMatch(text(402, CAP_402), /new accounts on this network/);
