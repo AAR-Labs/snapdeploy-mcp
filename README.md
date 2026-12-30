@@ -84,6 +84,9 @@ mobile app.
   (and its upgrade link when there is one), and the assistant is told not to retry. That
   includes the end of the free trial: from then on, apps without Always-On answer
   402 `TRIAL_ENDED` to start, wake and deploy.
+- **Abuse limits are relayed too.** A `429 NETWORK_BUDGET_REACHED` (new accounts on one
+  network reached their 24-hour limit for new apps or deploys) is an automatic abuse limit,
+  not a payment matter: the assistant tells the user the time in the reply and stops.
 
 ## Environment variables
 
