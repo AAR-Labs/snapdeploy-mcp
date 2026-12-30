@@ -436,6 +436,8 @@ const REFUSAL_ROWS: Array<[string, string]> = [
     "This app uses WebSockets (real-time). WebSocket connections only stay up on an Always-On container, so it cannot run on the free tier. Set up Always-On for this container and deploy again.",
   ],
   ["DEPLOY_CAP_REACHED", CEILING],
+  // GitHubBuildService.networkBudgetRefused (D1): the push and manual-build row
+  ["NETWORK_BUDGET_REACHED", NETWORK_SENTENCE],
 ];
 
 for (const [code, message] of REFUSAL_ROWS) {

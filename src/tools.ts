@@ -38,6 +38,7 @@ const NOT_STARTED_CODES = new Set([
   "SIZE_REQUIRES_ALWAYS_ON",
   "WEBSOCKET_REQUIRES_ALWAYS_ON",
   "DEPLOY_CAP_REACHED",
+  "NETWORK_BUDGET_REACHED", // D1 (30 Dec 2026): the per-network budget for new unpaid accounts
 ]);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
