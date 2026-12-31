@@ -11,7 +11,8 @@ variables, managed databases and custom domains — without leaving the chat.
 
 1. Sign in at [snapdeploy.dev](https://snapdeploy.dev), open **API Keys** and create a
    token with the `deploy` scope (the page generates the snippets below with your token
-   already filled in).
+   already filled in). A deploy or manage token is revoked automatically after 3 days if
+   the account has not deployed an app by then. You can create a new one at any time.
 2. Add the server to your client:
 
 **Claude Code**
@@ -67,7 +68,7 @@ There is no delete tool, and the server refuses deletes, subscription cancellati
 password changes for every token — those need a person signed in to the dashboard or the
 mobile app.
 
-**Prebuilt images.** `deploy` builds from a connected GitHub repository; there is no image tool. To run a public Docker image, use the dashboard (Deploy Your Application → Docker Image) or `POST /api/mobile/containers` with `name`, `image`, `imageTag`, `port`, then `POST /api/mobile/containers/{containerId}/start`. Images must come from Docker Hub, ghcr.io, quay.io or public.ecr.aws, publish linux/amd64 or linux/arm64, and pass SnapDeploy's create-time policy check; a `400 Security policy violation` is final and must not be retried. Full rules: https://snapdeploy.dev/llms-full.md
+**Prebuilt images.** `deploy` builds from a connected GitHub repository and `deploy_image` uploads a local `docker save` file; there is no tool for a public image by name. To run a public Docker image, use the dashboard (Deploy Your Application → Docker Image) or `POST /api/mobile/containers` with `name`, `image`, `imageTag`, `port`, then `POST /api/mobile/containers/{containerId}/start`. Images must come from Docker Hub, ghcr.io, quay.io or public.ecr.aws, publish linux/amd64 or linux/arm64, and pass SnapDeploy's create-time policy check; a `400 Security policy violation` is final and must not be retried. Full rules: https://snapdeploy.dev/llms-full.md
 
 ## Safety model
 
@@ -80,7 +81,12 @@ mobile app.
 - **Retry-safe deploys.** Identical requests inside ten minutes return the original
   deployment instead of starting another build.
 - **Plan limits are relayed, not retried.** 402/429 replies carry SnapDeploy's own message
-  and upgrade link, and the assistant is told not to retry.
+  (and its upgrade link when there is one), and the assistant is told not to retry. That
+  includes the end of the free trial: from then on, apps without Always-On answer
+  402 `TRIAL_ENDED` to start, wake and deploy.
+- **Abuse limits are relayed too.** A `429 NETWORK_BUDGET_REACHED` (new accounts on one
+  network reached their 24-hour limit for new apps or deploys) is an automatic abuse limit,
+  not a payment matter: the assistant tells the user the time in the reply and stops.
 
 ## Environment variables
 
@@ -88,7 +94,7 @@ mobile app.
 | --- | --- | --- |
 | `SNAPDEPLOY_API_KEY` | yes | Scoped token (`sd_pat_…`) or legacy API key |
 | `SNAPDEPLOY_READ_ONLY` | no | `1` exposes only the read tools |
-| `SNAPDEPLOY_BASE_URL` | no | Defaults to `https://snapdeploy.dev` |
+| `SNAPDEPLOY_BASE_URL` | no | Defaults to `https://snapdeploy.dev`, the only address SnapDeploy answers on; leave it unset. |
 
 ## Links
 

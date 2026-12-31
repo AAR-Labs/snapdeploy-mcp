@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ApiError, SnapDeployApi } from "./api.js";
 import type { Config } from "./config.js";
-import { apiErrorToText } from "./format.js";
+import { apiErrorToText, trialLine } from "./format.js";
 import { redact, toJson } from "./redact.js";
 
 type ToolResult = { content: Array<{ type: "text"; text: string }> };
@@ -22,27 +22,24 @@ async function resolveContainer(api: SnapDeployApi, ref: string): Promise<any | 
 
 const cid = (c: any): string => c.containerId ?? c.id;
 
-function capLine(cap: any): string {
-  if (!cap) return "";
-  // capped:false / remaining:-1 is the server's "exempt" state: an active
-  // Always-On or Sprint entitlement lifts the limit account-wide. dailyLimit
-  // still reads 5 in that state — never quote it to an uncapped user.
-  if (cap.capped === false || cap.remaining === -1 || cap.dailyLimit <= 0) {
-    return "Deploy limit: NONE — this account has an active Always-On or Sprint entitlement, so the free tier's 5-per-12h limit does not apply. Deploy freely.";
-  }
-  const reset = cap.timeUntilReset ? ` (resets in ${cap.timeUntilReset})` : "";
-  return `Deploy limit: ${cap.remaining} of ${cap.dailyLimit} left${reset} — failed attempts count too.`;
-}
-
-/** "FREE" alone misleads: Always-On is a per-container subscription, not a plan. */
+/** "FREE" alone misleads: Always-On is a per-container subscription, not a plan.
+ *  0.1.3: no deploy-limit line any more — users meet no deploy limit (only a hidden ceiling). */
 function planLine(boot: any): string {
   const plan = boot.user?.plan ?? "?";
   const aoCount = (boot.containers ?? []).filter((c: any) => c.alwaysOn === true).length;
-  const exempt = boot.deployCap && (boot.deployCap.capped === false || boot.deployCap.remaining === -1);
   if (aoCount > 0) return `${plan} plan + Always-On active on ${aoCount} container(s) (SnapDeploy sells per-container subscriptions, not account plans)`;
-  if (exempt) return `${plan} plan + an active Always-On/Sprint entitlement`;
   return `${plan} plan`;
 }
+
+/** Build refusals the platform records as a FAILED row with no build behind it. */
+const NOT_STARTED_CODES = new Set([
+  "TRIAL_ENDED",
+  "FREE_HOURS_EXHAUSTED",
+  "SIZE_REQUIRES_ALWAYS_ON",
+  "WEBSOCKET_REQUIRES_ALWAYS_ON",
+  "DEPLOY_CAP_REACHED",
+  "NETWORK_BUDGET_REACHED", // D1 (30 Dec 2026): the per-network budget for new unpaid accounts
+]);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -80,14 +77,14 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
 
   tool(
     "list_apps",
-    "List the user's SnapDeploy containers with status and URL, plus plan, deploy-limit and free-hours state. Start here to find container ids/names.",
+    "List the user's SnapDeploy containers with status and URL, plus plan, trial and running-hours state. Start here to find container ids/names.",
     {},
     false,
     async () => {
       const boot = await api.get("/api/mobile/bootstrap");
       const out = {
         plan: planLine(boot),
-        deployLimit: capLine(boot.deployCap),
+        trial: trialLine(boot.trial) || undefined,
         containers: boot.containers,
         freeHours: boot.usage,
       };
@@ -146,12 +143,11 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
 
   tool(
     "check_quota",
-    "Can the user deploy and run apps right now? Merges the deploy limit (5 per rolling 12h — ONLY for accounts without an Always-On/Sprint entitlement; failed attempts count) and the free-hours cap (containers refuse to start at 402 when exhausted), plus any unassigned Always-On subscriptions.",
+    "Can the user run and deploy apps right now? Shows the free-hours cap (containers refuse to start at 402 when the hours are used up), the trial state (days left; after the free trial or free plan has ended, start and deploy of apps without Always-On answer 402 with an Always-On link), plus any unassigned Always-On subscriptions.",
     {},
     false,
     async () => {
       const boot = await api.get("/api/mobile/bootstrap");
-      const cap = await api.get("/api/mobile/deploy-cap").catch(() => boot.deployCap);
       let spares: any[] = [];
       try {
         const u = await api.get("/api/mobile/services/always-on/unassigned");
@@ -162,14 +158,14 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
       const usage = boot.usage ?? {};
       const lines = [
         `Plan: ${planLine(boot)}`,
-        capLine(cap),
+        trialLine(boot.trial),
         usage.hoursLimit === -1
-          ? "Free-hours cap: none (paid entitlement active)."
+          ? "Free-hours cap: none for this account."
           : `Free hours: ${usage.hoursUsed?.toFixed?.(1) ?? usage.hoursUsed} used of ${usage.hoursLimit} (${usage.remainingHours?.toFixed?.(1) ?? usage.remainingHours} left).${usage.message ? " " + usage.message : ""}`,
         Array.isArray(spares) && spares.length > 0
           ? `Unassigned Always-On subscriptions: ${JSON.stringify(redact(spares))} — assign_always_on can attach one to a container.`
           : "",
-        "When the deploy limit is hit, deploys return 429 with a $1 Sprint Pack link. When free hours run out, containers refuse to start with 402 and an Always-On link. Relay those messages; never retry past them.",
+        "When the free hours are used up, or the free trial or free plan has ended, containers without Always-On refuse to start with 402 and an Always-On link. Relay those messages; never retry past them.",
       ];
       return lines.filter(Boolean).join("\n");
     }
@@ -223,7 +219,7 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
 
   tool(
     "deploy",
-    "Deploy a connected GitHub repo to SnapDeploy: creates the container if needed, links the repo, builds, and waits for the result. Reply includes the live URL or, on failure, the error and build-log tail. On accounts without an Always-On/Sprint entitlement this uses one unit of the deploy limit (failed attempts count); Always-On accounts are uncapped.",
+    "Deploy a connected GitHub repo to SnapDeploy: creates the container if needed, links the repo, builds, and waits for the result. Reply includes the live URL or, on failure, the error and build-log tail.",
     {
       repo: z.string().describe("owner/name of a repo on the user's connected GitHub"),
       container: z.string().optional().describe("Container name (default: repo name, lowercased)"),
@@ -234,7 +230,7 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
         .enum(["small", "medium", "large"])
         .optional()
         .describe(
-          "Container size: small (512 MB, free) | medium (2 GB, needs a STARTER Always-On) | large (4 GB, needs a PRO Always-On). Default small. If the account lacks the entitlement the platform returns its upgrade link — relay it, do not retry or silently fall back to small."
+          "Container size: small (512 MB; no Always-On needed until the free trial or free plan ends) | medium (2 GB, needs a STARTER Always-On) | large (4 GB, needs a PRO Always-On). Default small. If the account lacks the entitlement the platform returns its upgrade link — relay it, do not retry or silently fall back to small."
         ),
     },
     true,
@@ -246,7 +242,7 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
       const boot = await api.get("/api/mobile/bootstrap");
       const cap = boot.deployCap;
       if (cap?.capped && cap.remaining <= 0) {
-        return `Deploy limit already used up (${cap.dailyLimit} per rolling 12h; failed attempts count). A $1 Sprint Pack lifts it for 24h: ${api.absolute("/store?buy=sd_sprint_pack")} — or Always-On removes it. Not deploying.`;
+        return "Not deploying: this account has started the most deploys one account can start in 12 hours. Running apps are not affected. Tell the user and stop; do not retry now.";
       }
 
       const st = await api.get("/api/mobile/github/status").catch(() => null);
@@ -368,7 +364,6 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
         if (s && !["PENDING", "IN_PROGRESS"].includes(s)) break;
       }
 
-      const capAfter = await api.get("/api/mobile/deploy-cap").catch(() => null);
       const status = dep?.status ?? "IN_PROGRESS";
 
       if (status === "COMPLETED") {
@@ -376,22 +371,30 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
         return [
           `Deployed. Live at: ${c?.url ?? "(fetch with get_status)"}`,
           spec ? `Size: ${size} (${spec.memory} MB, ${spec.cpu} CPU units)` : "Size: small (512 MB) — pass size=\"medium\"|\"large\" if the account owns that Always-On tier.",
-          capLine(capAfter),
-          "Free plan note: the container sleeps after ~15 minutes idle — wake it with the wake tool, or Always-On keeps it running 24/7.",
+          "Note: without Always-On the container sleeps after ~15 minutes idle — wake it with the wake tool, or Always-On keeps it running 24/7.",
         ]
           .filter(Boolean)
           .join("\n");
       }
 
       if (["FAILED", "CANCELLED", "ROLLED_BACK"].includes(status)) {
+        // A refusal row (trial ended, hours, size, WebSocket, ceiling) has no build behind it:
+        // nothing to fix in the code, so relay it instead of inviting another attempt.
+        const notStarted = NOT_STARTED_CODES.has(String(dep?.errorCode ?? "").split(":")[0]);
+        if (notStarted) {
+          return [
+            `Build ${status} for ${repo} (deployment ${deploymentId}).`,
+            `Error code: ${dep.errorCode}`,
+            `This build was not started: ${dep?.errorMessage ?? dep.errorCode}. Relay this to the user; do not retry.`,
+          ].join("\n");
+        }
         const tail = (dep?.buildLogsTail ?? "").split("\n").slice(-40).join("\n");
         return [
           `Build ${status} for ${repo} (deployment ${deploymentId}).`,
           dep?.errorCode && `Error code: ${dep.errorCode}`,
           dep?.errorMessage && `Error: ${dep.errorMessage}`,
           tail && `Build log tail:\n${tail}`,
-          capLine(capAfter),
-          "You can fix the code and deploy again — but each attempt costs one deploy-limit unit, so diagnose before retrying.",
+          "You can fix the code and deploy again; read the build log tail first.",
         ]
           .filter(Boolean)
           .join("\n");
@@ -440,9 +443,9 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
         return `${verb} accepted for ${c.name}.\n${toJson(res)}`;
       }
     );
-  simpleAction("start", "Start a stopped container. May answer 402 when free hours are exhausted — relay that message and link, do not retry.");
+  simpleAction("start", "Start a stopped container. May answer 402 when the free hours are used up or the free trial or free plan has ended — relay that message and link, do not retry.");
   simpleAction("stop", "Stop a running container (safe, reversible — deletion is NOT possible through this connector by design).");
-  simpleAction("wake", "Wake a sleeping free-plan container so its URL serves again.");
+  simpleAction("wake", "Wake a sleeping container (one without Always-On) so its URL serves again. Answers 402 when the free hours are used up or the free trial or free plan has ended — relay it, do not retry.");
 
   tool(
     "create_database",
@@ -504,7 +507,7 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
 
   tool(
     "assign_always_on",
-    "Attach an UNASSIGNED Always-On subscription to a container (keeps it running 24/7 and lifts the deploy limit). Only call this after the user explicitly confirms — check_quota lists any unassigned subscriptions.",
+    "Attach an UNASSIGNED Always-On subscription to a container (keeps it running 24/7). Only call this after the user explicitly confirms — check_quota lists any unassigned subscriptions.",
     {
       subscription_id: z.string().describe("From check_quota or a 402 reply's spareSubscriptionId"),
       container: z.string().describe("Container name or id"),
@@ -523,12 +526,12 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
 
   tool(
     "deploy_image",
-    "Deploy a Docker image from a LOCAL `docker save` file (.tar, .tar.gz or .tgz) on this machine. The file is uploaded straight to SnapDeploy's storage with a presigned URL (never through the API), loaded, pushed to the private registry and started. The image must be built for linux/arm64 (docker buildx build --platform linux/arm64); an amd64 image fails at build time with a rebuild hint. Free accounts may upload up to 2 GB; any Always-On subscription raises the cap (the platform returns its store link on 402 — relay it, do not retry). Uses one deploy-limit unit like other deploys.",
+    "Deploy a Docker image from a LOCAL `docker save` file (.tar, .tar.gz or .tgz) on this machine. The file is uploaded straight to SnapDeploy's storage with a presigned URL (never through the API), loaded, pushed to the private registry and started. The image must be built for linux/arm64 (docker buildx build --platform linux/arm64); an amd64 image fails at build time with a rebuild hint. Free accounts may upload up to 2 GB; any Always-On subscription raises the cap (the platform returns its store link on 402 — relay it, do not retry).",
     {
       path: z.string().describe("Absolute path of the docker-save file on this machine"),
       container: z.string().optional().describe("Container name (default: derived from the file name)"),
       port: z.number().int().optional().describe("Port the app listens on inside the container (default 8080)"),
-      size: z.enum(["small", "medium", "large"]).optional().describe("small (512 MB, free) | medium (2 GB, STARTER Always-On) | large (4 GB, PRO Always-On)"),
+      size: z.enum(["small", "medium", "large"]).optional().describe("small (512 MB; no Always-On needed until the free trial or free plan ends) | medium (2 GB, STARTER Always-On) | large (4 GB, PRO Always-On)"),
     },
     true,
     async ({ path, container, port, size }) => {
@@ -586,12 +589,10 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
         const s = c?.status;
         if (s === "RUNNING" || s === "FAILED") break;
       }
-      const capAfter = await api.get("/api/mobile/deploy-cap").catch(() => null);
       if (c?.status === "RUNNING") {
         return [
           `Deployed ${fileName} (${(stat.size / 1048576).toFixed(0)} MB). Live at: ${c.url ?? "(fetch with get_status)"}`,
           `Container: ${wanted}, port ${port ?? 8080}, size ${size ?? "small"}.`,
-          capLine(capAfter),
         ]
           .filter(Boolean)
           .join("\n");
@@ -600,7 +601,6 @@ export function registerTools(server: McpServer, api: SnapDeployApi, cfg: Config
         return [
           `The image push or start FAILED for ${wanted}. Common cause: the image is not linux/arm64 — rebuild with docker buildx build --platform linux/arm64 and save again.`,
           `Deployment ${started?.deploymentId ?? "(unknown)"}; call get_deployments with container "${wanted}" for the build log.`,
-          capLine(capAfter),
         ]
           .filter(Boolean)
           .join("\n");

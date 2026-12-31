@@ -1,5 +1,16 @@
 import { ApiError, SnapDeployApi } from "./api.js";
 
+/** The platform's refusal code for its per-network budget of new apps and deploys for new unpaid accounts (D1). */
+export const NETWORK_BUDGET_REACHED = "NETWORK_BUDGET_REACHED";
+
+/** W-N-012 (founder-approved 30 Dec 2026); the number in the brackets is the status the platform answered with. */
+export function networkBudgetHeader(status: number): string {
+  return (
+    `NOT STARTED (${status}): new accounts on this network have reached their 24-hour limit for new apps or deploys. ` +
+    "This is an automatic abuse limit, not a payment matter. Do NOT retry: tell the user the time below and stop."
+  );
+}
+
 /** Turn a platform error into text the assistant can act on. The 402/429
  *  bodies are product moments, not bugs: relay the platform's own message,
  *  action link and CTA verbatim, and tell the assistant NOT to retry. */
@@ -14,11 +25,33 @@ export function apiErrorToText(err: unknown, api: SnapDeployApi): string {
     // Some 402 bodies carry redirectUrl instead of actionUrl (add-on create).
     const url = b.actionUrl ?? b.redirectUrl;
     const cta = b.actionText ?? "Purchase";
+    const reason = String(b.reason ?? b.error ?? "");
+    // D1 (30 Dec 2026): the network budget's refusal at a first start (W-N-012), never the payment header.
+    if (reason === NETWORK_BUDGET_REACHED) {
+      return [networkBudgetHeader(402), msg && `SnapDeploy says: ${msg}`, url && `→ ${cta}: ${api.absolute(url)}`]
+        .filter(Boolean)
+        .join("\n");
+    }
+    // 0.1.3: the trial's end and the hidden deploy ceiling get their own header. Accounts opened
+    // before the trial read "free plan" in the server's own title/message, so the header follows it.
+    const freePlan = /free plan/i.test(`${b.title ?? ""} ${msg}`);
+    const head =
+      reason === "TRIAL_ENDED"
+        ? freePlan
+          ? "FREE PLAN ENDED (402), not started: this account's free plan is over, so this app does not start, wake or deploy until it has Always-On or a Sprint Pack."
+          : "TRIAL ENDED (402), not started: this account's free trial is over, so this app does not start, wake or deploy until it has Always-On or a Sprint Pack."
+        : reason === "DEPLOY_CAP_REACHED"
+          ? "DEPLOY NOT STARTED (402): this account started an unusually high number of deploys in 12 hours; this is not a payment matter, wait and try later."
+          : "PAYMENT REQUIRED (402) — this is a plan limit working as designed, not a bug.";
     const lines = [
-      "PAYMENT REQUIRED (402) — this is a plan limit working as designed, not a bug.",
+      head,
       msg && `SnapDeploy says: ${msg}`,
       url && `→ ${cta}: ${api.absolute(url)}`,
     ];
+    if (reason === "DEPLOY_CAP_REACHED") {
+      lines.push("Do NOT retry — tell the user and stop.");
+      return lines.filter(Boolean).join("\n");
+    }
     if (b.spareSubscriptionId) {
       lines.push(
         `The account already has an UNASSIGNED Always-On subscription that fits this container ` +
@@ -33,12 +66,22 @@ export function apiErrorToText(err: unknown, api: SnapDeployApi): string {
   }
 
   if (err.status === 429) {
+    // D1 (30 Dec 2026): the network budget's refusal (W-N-012), never the 60-second rate-limit text.
+    if (b.error === NETWORK_BUDGET_REACHED || b.reason === NETWORK_BUDGET_REACHED) {
+      return [
+        networkBudgetHeader(429),
+        msg && msg !== NETWORK_BUDGET_REACHED && `SnapDeploy says: ${msg}`,
+        b.actionText && b.actionUrl && `→ ${b.actionText}: ${api.absolute(b.actionUrl)}`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
     if (b.error === "DEPLOY_CAP_REACHED" || b.reason === "DEPLOY_CAP_REACHED") {
       return [
-        "DEPLOY LIMIT REACHED (429) — free accounts get 5 deploys per rolling 12 hours, and failed attempts count.",
+        "DEPLOY NOT STARTED (429) — this account started an unusually high number of deploys in 12 hours.",
         msg && `SnapDeploy says: ${msg}`,
         b.actionText && b.actionUrl && `→ ${b.actionText}: ${api.absolute(b.actionUrl)}`,
-        "A $1 Sprint Pack lifts the limit for 24 hours; Always-On removes it. Do NOT retry — tell the user and stop.",
+        "Do NOT retry — tell the user and stop.",
       ]
         .filter(Boolean)
         .join("\n");
@@ -64,7 +107,14 @@ export function apiErrorToText(err: unknown, api: SnapDeployApi): string {
   }
 
   if (err.status === 401) {
-    return "UNAUTHORIZED (401): the SNAPDEPLOY_API_KEY is missing, wrong or revoked. The user can check it at /api-keys.";
+    return [
+      "UNAUTHORIZED (401): the SNAPDEPLOY_API_KEY is missing, wrong, expired or revoked. " +
+        "A deploy or manage token on an account that has not deployed an app is revoked automatically after 3 days. " +
+        `The user creates a new token at ${api.absolute("/api-keys")} and restarts the assistant. Do not retry.`,
+      typeof b.message === "string" && b.message && `SnapDeploy says: ${b.message}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
   }
 
   // 14 Oct 2026: the platform's container action guard answers 409 with a reason code.
@@ -72,6 +122,10 @@ export function apiErrorToText(err: unknown, api: SnapDeployApi): string {
   // the same call — use the right tool instead).
   if (err.status === 409) {
     const reason = String(b.reason ?? b.errorCode ?? "");
+    // D1 (30 Dec 2026): the network budget's refusal on start_container / wake_container (W-N-012, status 409).
+    if (reason === NETWORK_BUDGET_REACHED) {
+      return [networkBudgetHeader(409), msg && `SnapDeploy says: ${msg}`].filter(Boolean).join("\n");
+    }
     const stateRules: Record<string, string> = {
       CONTAINER_NOT_STOPPED:
         "Start and wake work only on a STOPPED container. Check get_status; if it is already RUNNING there is nothing to do; if it is FAILED, use deploy to rebuild it.",
@@ -104,4 +158,43 @@ export function apiErrorToText(err: unknown, api: SnapDeployApi): string {
 
   const detail = typeof b === "object" ? JSON.stringify(b).slice(0, 800) : String(b);
   return `SnapDeploy API error ${err.status} on ${err.path}: ${msg || detail}`;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** An ISO instant printed the way the platform prints an end ("14 Feb 2027 at 00:30 UTC"); "" when unusable. */
+export function endDateText(iso: unknown): string {
+  if (typeof iso !== "string" || !iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()} at ${hh}:${mm} UTC`;
+}
+
+/** One line from the bootstrap's `trial` block; "" when there is nothing to say (no block, state NONE, no date). */
+export function trialLine(trial: any): string {
+  if (!trial || typeof trial !== "object") return "";
+  const end = endDateText(trial.endsAt);
+  switch (trial.state) {
+    case "ACTIVE":
+    case "ENDING_SOON": {
+      if (!end) return "";
+      const n = trial.daysLeft;
+      const left = typeof n === "number" ? ` (${n} ${n === 1 ? "day" : "days"} left)` : "";
+      const gitHub =
+        trial.canExtendWithGitHub === true
+          ? " Connecting a GitHub account at least 30 days old extends it to 30 days."
+          : "";
+      return `Trial: ends ${end}${left}.${gitHub}`;
+    }
+    case "NOTICE":
+      return end
+        ? `The free plan of this account ends on ${end}; from then apps without Always-On do not start, wake or deploy.`
+        : "";
+    case "ENDED":
+      return `${trial.cohort === "EXISTING" ? "Free plan" : "Trial"} ended${end ? ` on ${end}` : ""}: apps without Always-On answer 402 TRIAL_ENDED.`;
+    default:
+      return "";
+  }
 }

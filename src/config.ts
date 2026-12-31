@@ -1,3 +1,14 @@
+import { readFileSync } from "node:fs";
+
+/** The package's own version, read from the package.json every install ships (never a fixed string). */
+export const VERSION: string = (() => {
+  try {
+    return String(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
+  } catch {
+    return "unknown";
+  }
+})();
+
 export interface Config {
   apiKey: string;
   baseUrl: string;
